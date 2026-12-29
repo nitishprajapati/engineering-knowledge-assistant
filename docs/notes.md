@@ -64,6 +64,31 @@ Relational databases (`LIKE`, B-tree indexes) and traditional full-text search m
 - **Similarity metrics (Cosine Distance):** Cosine measures the angle between two vectors, ignoring vector length/magnitude. Because truncated vectors from `gemini-embedding-001` (e.g., 768 instead of 3,072) are not auto-normalized by Google, COSINE_DISTANCE is the safe metric to use.
 - **How similarity search works:** Your query text is embedded with the same model → PGVector uses an HNSW index (an approximate nearest-neighbor graph) to locate the closest stored vectors → Spring AI returns the `topK` closest `Document` objects along with a similarity score (`0.0` to `1.0`, higher means closer).
 
+### What is PGVector ? 
+pgvector is an extension inside Postgres that gives you a new column type (vector) to store list-of-number data alongside your normal text and IDs. (It lives inside PostgreSQL)
+
+### Some Additional Fundamentals:
+#### 1. PostgreSQL does NOT convert the runbook into a vector
+- Postgres only stores and searches the numbers. 
+- Your application (e.g., via Spring AI) sends the runbook text to an embedding model (like Gemini or OpenAI). That model turns the text into a list of numbers, and your app saves those numbers into Postgres.
+
+#### 2. Similarity scores and distances are NOT stored in the database
+- A score or distance only exists between two vectors (your search query vs. a stored runbook).
+- Because the search query changes every time a user asks a question, Postgres calculates the cosine distance on the fly during your search query — it doesn't save a static score when you insert the runbook.
+
+#### 3. Runbooks are usually split into chunks first
+- Instead of turning a massive 10-page runbook into one single vector, you usually break it into smaller sections or paragraphs ("chunks"). Each chunk gets its own row and its own 768-dimension vector so search results point to the exact troubleshooting step needed.
+
+### How the flow actually works
+
+| Step |	What Happens |	Who Does It?
+|------|-------------|-------|
+|1. **Save**	|Runbook text is converted into 768 numbers.	|**Embedding Model** (via your app)|
+|2. **Store**	|Original text + 768 numbers are saved as a row. (No score yet)	|**PostgreSQL** (`pgvector`)|
+|3. **Query**	|User's question ("DB pool exhausted") is turned into 768 numbers.	|**Embedding Model** (via your app)|
+|4. **Match**	|Postgres compares the query numbers to all saved rows and calculates cosine distance on the fly to rank the best matches.	|**PostgreSQL** (`pgvector`)|
+
+
 ### B. Docker Fundamentals
 - **Image:** Read-only blueprint (`pgvector/pgvector:pg16`). 
 - **Container:** Running instance created from an image (`eka_pgvector`). 
