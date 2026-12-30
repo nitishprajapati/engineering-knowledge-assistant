@@ -138,6 +138,7 @@ IngestionController
 ## 8. How to Run It
 ### 1. **Start Docker Desktop**
 
+<a id="start-docker-postgres"></a>
 ### 2. **Start Postgres + PGVector** 
    (In the project directory where docker-compose.yaml is located):
    ```bash
@@ -158,7 +159,7 @@ IngestionController
    ![started_spring_boot_monitoring_hikaripool_logs.png](assets/day2/started_spring_boot_monitoring_hikaripool_logs.png)
 
 ## 9. How to Verify It Works (Run All 4 Checks)
-### Check 1 — Seed the 4 sample notes:
+### <span style="color: #0066cc;">Check 1 — Seed the 4 sample notes:
 ```bash
 curl -X POST http://localhost:8080/api/v1/ingest/sample
 ```
@@ -166,14 +167,14 @@ curl -X POST http://localhost:8080/api/v1/ingest/sample
 *(Run this once—calling it twice inserts duplicate rows, which is a great hint for why Day 3/idempotency matters.)*
 ![day_2_ingest_sample_notes.png](assets/day2/day_2_ingest_sample_notes.png)
 
-### Check 2 — Inspect the actual vector rows inside Docker Postgres:
+### <span style="color: #0066cc;">Check 2 — Inspect the actual vector rows inside Docker Postgres:
 ```bash
 docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "SELECT id, left(content, 55) AS preview, metadata, vector_dims(embedding) AS dims FROM vector_store;"
 ```
 You should see 4 rows, your JSON metadata, and dims = 768. You just traced text all the way into a 768-float vector stored in PostgreSQL.
 ![day_2_inspecting_actual_vector_rows_inside_docker_postgres.png](assets/day2/day_2_inspecting_actual_vector_rows_inside_docker_postgres.png)
 
-###  Check 3 — Semantic match with ZERO shared keywords:
+###  <span style="color: #0066cc;">Check 3 — Semantic match with ZERO shared keywords:
 ```bash
 curl -G --data-urlencode "query=app is running out of database connections" "http://localhost:8080/api/v1/ingest/search?topK=2"
 ```
@@ -181,7 +182,7 @@ curl -G --data-urlencode "query=app is running out of database connections" "htt
 The db-runbook.md (HikariCP) note ranks #1 with the highest score, even though "HikariCP" and "exhaustion" are not in your query.
 ![day_2_semantic_match_with_zero_shared_keywords.png](assets/day2/day_2_semantic_match_with_zero_shared_keywords.png)
 
-### Check 4 — Deliberate failure test (observe similarity search's limitation):
+### <span style="color: #0066cc;">Check 4 — Deliberate failure test (observe similarity search's limitation):
 ```bash
 curl -G --data-urlencode "query=how to bake sourdough bread" "http://localhost:8080/api/v1/ingest/search?topK=2"
 ```
@@ -208,8 +209,7 @@ docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "TRUNCATE TABLE vecto
 ---
 
 # Day 3: Document Ingestion, Text Extraction & Chunking
-**In short on what we did on day 3:**
-> 
+
 ## 1. Objective
 Replace Day 2's hardcoded `/sample` notes with a real file ingestion pipeline (`POST /api/v1/ingest/upload`) that accepts `.txt`, `.md`, or `.pdf` technical guides, **extracts** text with Apache Tika, **chunks** it with `TokenTextSplitter`, stamps rich source metadata onto every chunk, and **stores** the resulting 768-dimensional vectors in PGVector.
 
@@ -301,3 +301,71 @@ HTTP 200 JSON: { documentId, filename, chunksStored }
 - Day 2 committed and working (`docker compose up -d` running `eka_pgvector`, `vector_store` table verified). 
 - `GenAiConfig.java` is in `com.nitish.eka.config`. 
 - Check what version of Spring AI your `pom.xml` uses (in `<spring-ai.version>`). If it is `2.0.0`–`2.0.2`, consider bumping to `2.0.3` (or `2.1.0`) when convenient for the [Tika security fix](#tika-security-fix)
+
+## 6. How to Run it
+1. Make sure [Docker Postgres is running](#start-docker-postgres) (`docker compose up -d`).
+2. Clear Day 2's dummy rows *(if they exist)* so your database only holds clean Day 3 chunks:
+   ```bash
+   docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "TRUNCATE TABLE vector_store;"
+   ```
+    - In below screenshot, viewing the sample records (that we added on Day 2) using Dbeaver:
+   ![DBeaver viewing Sample data from PostGres.png](assets/day3/DBeaver%20viewing%20Sample%20data%20from%20PostGres.png)
+    - ![PostGres Sample Ingestion records deleted using docker postgres truncate command.png](assets/day3/PostGres%20Sample%20Ingestion%20records%20deleted%20using%20docker%20postgres%20truncate%20command.png)
+3. Start Spring Boot (`./mvnw spring-boot:run` or run from IntelliJ).
+
+## How to Verify It Works (Run all 4 checks)
+
+### <span style="color: #0066cc;">Check 1 – Upload the real runbook file:</span>
+```bash
+curl -X POST http://localhost:8080/api/v1/ingest/upload -F "file=@docs/samples/payment-service-runbook.md"
+```
+Expected JSON (exact `chunksStored` will be around 3–5 depending on token boundaries):
+```json
+{
+  "documentId": "a1b2c3d4-...",
+  "filename": "payment-service-runbook.md",
+  "chunksStored": 4
+}
+```
+Executed cURL from postman:
+![day-3-upload-real-runbook-file-verified-via-postman.png](assets/day3/day-3-upload-real-runbook-file-verified-via-postman.png)
+Notice that response says **4 chunks created**. So we should see 4 corresponding records in PostGres.
+
+*Verified above on DBeaver:*
+![day3-ingested-real-runbook-in-postgres-and-verified-records-chunks-on-dbeaver.png](assets/day3/day3-ingested-real-runbook-in-postgres-and-verified-records-chunks-on-dbeaver.png)
+
+### <span style="color: #0066cc;">Check 2 – Inspect the chunked rows & metadata in Postgres:</span>
+```bash
+docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "SELECT metadata->>'source' AS src, metadata->>'chunkIndex' AS idx, metadata->>'totalChunks' AS total, length(content) AS chars, left(content, 60) AS preview FROM vector_store ORDER BY (metadata->>'chunkIndex')::int;"
+```
+
+OR
+
+postgres query:
+```sql
+SELECT 
+    metadata->>'source' AS src, 
+    (metadata->>'chunkIndex')::int AS idx, 
+    (metadata->>'totalChunks')::int AS total, 
+    length(content) AS chars, 
+    left(content, 60) AS preview 
+FROM vector_store 
+ORDER BY src, idx;
+```
+Look at `idx`, `total`, `chars`, and `preview`. You should see your single Markdown file cleanly split into numbered chunks with `chunkIndex 0, 1, 2, ...` and full traceability metadata!
+![day3-check2-inspecting-chunked-rows-and-metadata-in-postgres.png](assets/day3/day3-check2-inspecting-chunked-rows-and-metadata-in-postgres.png)
+
+### <span style="color: #0066cc;">Check 3 – Search for a specific incident (verify the exact right chunk ranks #1):</span>
+```bash
+curl -G --data-urlencode "query=Why are checkout threads timing out waiting for JDBC connections during evening UPI traffic?" "http://localhost:8080/api/v1/ingest/search?topK=2"
+```
+**Expected:** <br>The `PAY-504` / `@Transactional` + HikariCP chunk ranks #1 with a strong score, while the Redis/JWT/RabbitMQ chunks rank lower.
+![day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png](assets/day3/day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png)
+
+### <span style="color: #0066cc;">Check 4 – Negative validation test (test your guardrails):</span>
+Try uploading an unsupported file (e.g., `pom.xml`):
+```bash
+curl -i -X POST http://localhost:8080/api/v1/ingest/upload -F "file=@pom.xml"
+```
+**Expected:** <br>Request is rejected with `Unsupported file type. Allowed formats: [.txt, .md, .pdf]` (returns HTTP 500 for now; on Day 7 we will map `IllegalArgumentException` to a clean HTTP `400 Bad Request via GlobalExceptionHandler`).
+![day3-check4-trying-to-ingest-unsupported-file.png](assets/day3/day3-check4-trying-to-ingest-unsupported-file.png)

@@ -3,11 +3,13 @@ package com.nitish.eka.ingestion;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 import java.util.Map;
@@ -16,9 +18,11 @@ import java.util.Map;
 @RequestMapping("/api/v1/ingest")
 public class IngestionController {
 
+    private final IngestionPipeline ingestionPipeline;
     private final VectorStore vectorStore;
 
-    public IngestionController(VectorStore vectorStore) {
+    public IngestionController(IngestionPipeline ingestionPipeline, VectorStore vectorStore) {
+        this.ingestionPipeline = ingestionPipeline;
         this.vectorStore = vectorStore;
     }
 
@@ -47,10 +51,15 @@ public class IngestionController {
         return Map.of("status", "ingested", "count", docs.size());
     }
 
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public IngestionPipeline.IngestionResult uploadDocument(@RequestParam("file") MultipartFile file) {
+        return ingestionPipeline.ingest(file);
+    }
+
     @GetMapping("/search")
     public List<SearchHit> search(
             @RequestParam String query,
-            @RequestParam(defaultValue = "2") int topK) {
+            @RequestParam(defaultValue = "3") int topK) {
 
         SearchRequest request = SearchRequest.builder()
                 .query(query)
