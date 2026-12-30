@@ -204,3 +204,100 @@ Notice the simple math Postgres just did: `score = 1 - distance` (`1 - 0.29 = 0.
 ```bash
 docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "TRUNCATE TABLE vector_store;"
 ```
+
+---
+
+# Day 3: Document Ingestion, Text Extraction & Chunking
+**In short on what we did on day 3:**
+> 
+## 1. Objective
+Replace Day 2's hardcoded `/sample` notes with a real file ingestion pipeline (`POST /api/v1/ingest/upload`) that accepts `.txt`, `.md`, or `.pdf` technical guides, **extracts** text with Apache Tika, **chunks** it with `TokenTextSplitter`, stamps rich source metadata onto every chunk, and **stores** the resulting 768-dimensional vectors in PGVector.
+
+## 2. Why This Feature Exists
+An Engineering Knowledge Assistant is useless if developers have to edit Java code to add documentation. Separating ingestion into three clean classes (`IngestionController` → `DocumentReaderService` → `IngestionPipeline`) gives you a testable, reusable ETL workflow—and lays the exact foundation needed later for Day 6 unit tests and optional async RabbitMQ ingestion.
+
+## 3. Essential Concepts (Depth Classification)
+- **ETL Pipeline** (`DocumentReader` → `DocumentTransformer` → `DocumentWriter`) — Spring AI's clean separation of extracting text, transforming/splitting it, and writing to a vector store.
+- Apache Tika (`TikaDocumentReader`): Universal document parser that extracts plain text from PDF, DOCX, Markdown, HTML, and TXT using one Java class.
+- `TokenTextSplitter`:
+  - `TokenTextSplitter` is a **DocumentTransformer** class in **Spring AI** (`org.springframework.ai.transformer.splitter.TokenTextSplitter`) used to split large documents into smaller text chunks based on **token count** rather than character count.
+  - It is primarily used in Retrieval-Augmented Generation (RAG) ETL pipelines to ensure text chunks fit within an embedding model's or LLM's strict token limits before generating vector embeddings.
+  - Key Config Params:<small>
+    - `chunkSize` *(Default: 800)*. The target maximum number of tokens per chunk.
+    - `minChunkSizeChars` *(Default: 350)*. The minimum character length required before looking for a punctuation split point.
+    - `minChunkLengthToEmbed` *(Default: 5)*. Discards leftover trailing chunks shorter than this character length.
+    - `chunkOverlap` **(Spring AI 2.1+)**. Defines how many tokens overlap between consecutive chunks to preserve context across boundaries.</small>
+  > [!IMPORTANT]
+  > Built-in `.withChunkOverlap(...)` was added in **Spring AI 2.1.0**. In **Spring AI 2.0.x (2.0.0–2.0.3)**, `TokenTextSplitter` splits cleanly at token limits and sentence punctuation marks (`.`, `?`, `!`, `\n`) without native token overlap.
+- **Chunk Metadata Enrichment**:
+  Tagging every chunk with `documentId`, `source` (filename), `chunkIndex`, and `totalChunks` so Day 4 can cite exact sources and later support deleting/re-uploading a specific file.
+- **Ingestion Failure Modes**:
+  - **Scanned PDFs:** <small>A PDF made of scanned images has no selectable text; Tika returns an empty string (needs OCR—out of scope for MVP). </small> 
+  - **Duplicate uploads:** <small>Uploading the same file twice inserts duplicate chunks into `vector_store`, skewing `topK` results so all top 3 results might be copies of the exact same paragraph! (In production, we solve this via SHA-256 content hashing or deleting prior chunks by `source`/`documentId` before re-inserting.)   </small>
+  -  <a id="tika-security-fix"></a>**Memory exhaustion on untrusted uploads:** 
+  <small> `TikaDocumentReader` parses files in memory (Spring AI 2.0.3 / 2.1.0 patched `CVE-2026-59338` regarding unbounded Tika write limits). Always cap upload sizes at the HTTP layer (`spring.servlet.multipart.max-file-size`) and allowlist extensions.</small>
+    - ***To Explain above:***
+        >
+        >**1. "Memory exhaustion on untrusted uploads"**
+        >
+        >**What it means:** If you allow random users ("untrusted uploads") to upload files, a malicious or careless user could upload a massive file — or a tiny compressed file (like a "zip bomb" or deeply nested PDF) that expands into gigabytes of text when opened.
+        > 
+        >• **The result:** Your server tries to load all that text into its RAM at once, runs out of memory, and crashes (`OutOfMemoryError`).
+        > 
+        > ---
+        >**2. "`TikaDocumentReader` parses files in memory..."**
+        >
+        >**What it means:** `TikaDocumentReader` (the Spring AI tool that reads text out of PDFs, Word docs, etc.) loads the extracted text directly into your server's RAM.
+        > 
+        >**The bug (CVE-2026-59338):** Older versions of Spring AI did not put a safety cap on how much text Apache Tika was allowed to extract into memory at once. Updating to Spring AI 2.0.3 or 2.1.0 adds a built-in safety limit to stop Tika before it eats all your RAM.
+        >
+        > ---
+        >**3. "Always cap upload sizes at the HTTP layer..."**
+        >
+        >**What it means:** Don't wait until `TikaDocumentReader` opens the file to realize it's too big. Reject oversized files at the front door (when the HTTP request first arrives).
+        >
+        >**How to do it:** Add this to your `application.yml` (or `application.properties`) so Spring Boot blocks anything larger than, say, 10MB before your code even touches it:
+        > ```YML
+        > spring:
+        >   servlet:
+        >       multipart:
+        >           max-file-size: 10MB
+        >           Max-request-size: 10MB
+        > ```
+        >         
+        > ---
+        > **4. "...and allowlist extensions"**
+        > 
+        >**What it means:** Only accept the exact file types your app actually expects (like `.pdf`, `.txt`, `.docx`) and block everything else. Tika supports hundreds of obscure formats, some of which are much easier to exploit than plain text or standard PDFs.
+        > 
+        > 
+
+## 4. Architecture & Data Flow
+```
+POST /api/v1/ingest/upload (multipart/form-data: file=runbook.md)
+  │
+  ▼
+IngestionController
+  │  (HTTP boundary: receives MultipartFile, returns IngestResponse JSON)
+  ▼
+DocumentReaderService
+  │  (1. Validates non-empty file & allowed extension: .txt, .md, .pdf)
+  │  (2. TikaDocumentReader extracts raw text -> List<Document>)
+  │  (3. Rejects blank text, e.g., scanned image-only PDFs)
+  ▼
+IngestionPipeline
+  │  (1. TokenTextSplitter splits raw Document(s) into ~300-token chunks)
+  │  (2. Stamps metadata: documentId, source, chunkIndex, totalChunks)
+  │  (3. Calls VectorStore.add(chunks) -> Gemini Embedding API -> PGVector INSERT)
+  ▼
+HTTP 200 JSON: { documentId, filename, chunksStored }
+```
+![architecture & data flow of RAG.jpg](assets/day3/architecture%20%26%20data%20flow%20of%20RAG.jpg)
+
+![RAG architecture & data flow in Spring AI.jpg](assets/day3/RAG%20architecture%20%26%20data%20flow%20in%20Spring%20AI.jpg)
+*RAG architecture and data flow in Spring AI (Source: [Spring AI Reference: Retrieval Augmented](https://docs.spring.io/spring-ai/reference/concepts.html#concept-rag))*
+
+## 5. Prerequisites
+- Day 2 committed and working (`docker compose up -d` running `eka_pgvector`, `vector_store` table verified). 
+- `GenAiConfig.java` is in `com.nitish.eka.config`. 
+- Check what version of Spring AI your `pom.xml` uses (in `<spring-ai.version>`). If it is `2.0.0`–`2.0.2`, consider bumping to `2.0.3` (or `2.1.0`) when convenient for the [Tika security fix](#tika-security-fix)

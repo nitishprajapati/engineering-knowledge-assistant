@@ -24,14 +24,14 @@ http://localhost:8080/api/v1/ask/rag?question=What%20is%20the%20difference%20bet
 | `...genai.chat.temperature` | `0.0` | Makes responses deterministic and factual rather than creative (essential for RAG). |
 | `...genai.chat.thinking-level` | `LOW` | Reduces internal reasoning token generation to keep Q&A latency low and save quota. |
 
-
+---
 
 ## Day 2: Docker Compose, PGVector, Embeddings & First Semantic Search
 
 ### Goal
 Run PostgreSQL with the PGVector extension in Docker Compose, wire Spring AI's Google GenAI embedding model (gemini-embedding-001) and VectorStore, store 4 sample engineering notes as 768-dimensional vectors, inspect the stored rows directly in SQL, and verify semantic search against queries that share zero exact keywords.
 
----
+
 
 ### Key Engineering Decisions & Troubleshooting (ADRs)
 
@@ -84,3 +84,17 @@ Run PostgreSQL with the PGVector extension in Docker Compose, wire Spring AI's G
 #### ADR-07: Explicit `embedding.api-key` Property
   - **Context:** Spring AI 2.x embedding auto-configuration constructs `GoogleGenAiEmbeddingConnectionDetails` independently of the chat `Client` bean and does not inherit `spring.ai.google.genai.api-key`.
   - **Decision:** Set `spring.ai.google.genai.embedding.api-key: ${GEMINI_API_KEY}` explicitly so embeddings route through the free Gemini Developer API instead of failing looking for Vertex AI credentials.
+
+---
+
+## Day 3: Document Ingestion ETL Pipeline (Extract, Chunk, Tag, Store)
+
+### Goal
+Replace hardcoded Day 2 sample notes with a real multipart document ingestion pipeline supporting `.txt`, `.md`, and `.pdf` technical guides using Apache Tika and `TokenTextSplitter`.
+
+### Key Engineering Decisions (ADRs)
+
+#### ADR-08: Upgrade to Spring Boot 4.2.1 and Spring AI 2.1.1 for Native Token Overlap
+
+- **Context:** Spring AI 2.0.x splits documents strictly at sentence endings with no overlap, which can separate headings or key context from the text that follows. Built-in chunk overlap (`.withChunkOverlap(...)`) was added in Spring AI 2.1.0, which requires Spring Boot 4.2.x.
+  - **Decision:** Upgrade `spring-boot-starter-parent` from `4.1.2` to `4.2.1` and `spring-ai-bom` from `2.0.x` to `2.1.1` so we can use `.withChunkOverlap(50)` to keep context connected across chunks and improve search accuracy.
