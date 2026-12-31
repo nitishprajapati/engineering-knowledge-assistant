@@ -362,10 +362,56 @@ curl -G --data-urlencode "query=Why are checkout threads timing out waiting for 
 **Expected:** <br>The `PAY-504` / `@Transactional` + HikariCP chunk ranks #1 with a strong score, while the Redis/JWT/RabbitMQ chunks rank lower.
 ![day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png](assets/day3/day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png)
 
+### <span style="color: #0077cc;">Check 1, 2 & 3 i.e. Ingesting & Inspecting <span style="background-color:#e9ff32;">With Chunk Overlapping:</span></span>
+![day3-check1-check2-check3-ingesting-runbook-with-CHUNK_OVERLAPPING.png](assets/day3/day3-check1-check2-check3-ingesting-runbook-with-CHUNK_OVERLAPPING.png)
+
 ### <span style="color: #0066cc;">Check 4 – Negative validation test (test your guardrails):</span>
-Try uploading an unsupported file (e.g., `pom.xml`):
+#### <span style="background-color: #FFF5D9">A. Try uploading an unsupported file (e.g., `pom.xml`):
 ```bash
 curl -i -X POST http://localhost:8080/api/v1/ingest/upload -F "file=@pom.xml"
 ```
 **Expected:** <br>Request is rejected with `Unsupported file type. Allowed formats: [.txt, .md, .pdf]` (returns HTTP 500 for now; on Day 7 we will map `IllegalArgumentException` to a clean HTTP `400 Bad Request via GlobalExceptionHandler`).
 ![day3-check4-trying-to-ingest-unsupported-file.png](assets/day3/day3-check4-trying-to-ingest-unsupported-file.png)
+
+#### <span style="background-color: #FFF5D9">B. Trying to Injest (a) File exceeding allowed size limit & (b) Scanned PDF:</span>
+![day3-check4-trying-to-ingest-file-exceeding-allowed-limit-andscanned-pdf.png](assets/day3/day3-check4-trying-to-ingest-file-exceeding-allowed-limit-andscanned-pdf.png)
+
+## Troubleshooting & Common Issues
+
+- **Compile error on `TokenTextSplitter.builder()` or `withChunkOverlap`**
+  Make sure `.withChunkOverlap(50)` is not uncommented if `pom.xml` targets Spring AI `2.0.x`. Chunk overlap support was introduced in Spring AI `2.1.0+`.
+- **`MaxUploadSizeExceededException`**
+  The uploaded file exceeds the `5MB` multipart limit configured in `application.yml`.
+- **Scanned PDF returns `"No extractable text found"`**
+  Expected behavior. Apache Tika extracts embedded text streams, not pixels from scanned images. Scanned PDFs require an OCR step prior to ingestion.
+- **Gemini `429` rate limit during `vectorStore.add(chunks)`**
+  Free-tier embedding APIs enforce per-minute request and token limits. Keep local test files small (1–10 pages). In production, large documents should be processed in batches using an async worker (e.g., RabbitMQ).
+- **Duplicate rows when uploading the same file twice**
+  *Known MVP limitation:* Re-uploading the same file currently appends duplicate chunks to `vector_store`. Future work will add idempotency via SHA-256 content hashing or delete-by-source before re-ingesting.
+
+
+
+## Architecture & Design Notes
+
+### Why chunk documents instead of embedding the whole file?
+Embedding a long, multi-topic document averages unrelated concepts into a single diluted vector, which hurts retrieval accuracy and wastes LLM context window tokens.
+
+### Chunk size & overlap tradeoffs
+- **Too small:** Breaks surrounding context (e.g., separating an error code from its resolution).
+- **Too large:** Dilutes vector focus and reduces search precision.
+- **Overlap:** Repeats boundary tokens so sentences aren't cut in half, at the cost of slightly higher storage usage and extra embedding API calls.
+
+### Why attach metadata (`documentId`, `source`, `chunkIndex`)?
+- **Citations:** Lets RAG responses reference the exact source file and chunk position.<br>
+  <span style="color: grey; background-color:#FFF5D9;">Because each chunk has `source` (the filename) and `chunkIndex` (its position), the AI can tell the user, *"I got this answer from runbook.md, section 2."* This builds trust and lets people check the original file.</span>
+- **Lifecycle management:** Makes it possible to delete or update specific chunks when a document is re-uploaded.<br>
+  <span style="color: grey; background-color:#FFF5D9;">If you edit a file and upload it again, you need to remove the old version. Without `documentId` or `source` attached, you wouldn't know which chunks belong to that file – you'd be stuck with outdated or duplicate text in your database.</span>
+- **Access control & filtering:** Supports metadata-based filtering (e.g., per-tenant or per-department security).<br>
+  <span style="color: grey; background-color:#FFF5D9;">If different teams or customers share the same database, you can tag chunks with labels like department: HR or tenantId: CompanyA. When someone searches, you filter by those tags so the AI only pulls chunks that person is allowed to see.</span>
+
+### Common ingestion pipeline failure modes
+- **Scanned PDFs:** Yield empty text without an OCR pre-processing step.
+- **Complex formatting:** Tables and code blocks can lose structure during raw text extraction.
+- **Duplicate uploads:** Pollute `topK` similarity search results if idempotency isn't enforced.
+- **Memory exhaustion:** Synchronous in-memory parsing of very large files can trigger `OutOfMemoryError`.
+- **API throttling:** Bursting large chunk batches can hit embedding provider rate limits (`429`).

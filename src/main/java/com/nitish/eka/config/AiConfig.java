@@ -22,7 +22,7 @@ public class AiConfig {
                 .withMaxNumChunks(1000)
                 .withKeepSeparator(true)
                 // If your pom.xml uses Spring AI 2.1.0+, you can also enable overlap:
-                // .withChunkOverlap(50)
+                .withChunkOverlap(50)
                 .build();
     }
 }
