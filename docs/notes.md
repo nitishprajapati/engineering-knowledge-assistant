@@ -64,6 +64,31 @@ Relational databases (`LIKE`, B-tree indexes) and traditional full-text search m
 - **Similarity metrics (Cosine Distance):** Cosine measures the angle between two vectors, ignoring vector length/magnitude. Because truncated vectors from `gemini-embedding-001` (e.g., 768 instead of 3,072) are not auto-normalized by Google, COSINE_DISTANCE is the safe metric to use.
 - **How similarity search works:** Your query text is embedded with the same model → PGVector uses an HNSW index (an approximate nearest-neighbor graph) to locate the closest stored vectors → Spring AI returns the `topK` closest `Document` objects along with a similarity score (`0.0` to `1.0`, higher means closer).
 
+### What is PGVector ? 
+pgvector is an extension inside Postgres that gives you a new column type (vector) to store list-of-number data alongside your normal text and IDs. (It lives inside PostgreSQL)
+
+### Some Additional Fundamentals:
+#### 1. PostgreSQL does NOT convert the runbook into a vector
+- Postgres only stores and searches the numbers. 
+- Your application (e.g., via Spring AI) sends the runbook text to an embedding model (like Gemini or OpenAI). That model turns the text into a list of numbers, and your app saves those numbers into Postgres.
+
+#### 2. Similarity scores and distances are NOT stored in the database
+- A score or distance only exists between two vectors (your search query vs. a stored runbook).
+- Because the search query changes every time a user asks a question, Postgres calculates the cosine distance on the fly during your search query — it doesn't save a static score when you insert the runbook.
+
+#### 3. Runbooks are usually split into chunks first
+- Instead of turning a massive 10-page runbook into one single vector, you usually break it into smaller sections or paragraphs ("chunks"). Each chunk gets its own row and its own 768-dimension vector so search results point to the exact troubleshooting step needed.
+
+### How the flow actually works
+
+| Step |	What Happens |	Who Does It?
+|------|-------------|-------|
+|1. **Save**	|Runbook text is converted into 768 numbers.	|**Embedding Model** (via your app)|
+|2. **Store**	|Original text + 768 numbers are saved as a row. (No score yet)	|**PostgreSQL** (`pgvector`)|
+|3. **Query**	|User's question ("DB pool exhausted") is turned into 768 numbers.	|**Embedding Model** (via your app)|
+|4. **Match**	|Postgres compares the query numbers to all saved rows and calculates cosine distance on the fly to rank the best matches.	|**PostgreSQL** (`pgvector`)|
+
+
 ### B. Docker Fundamentals
 - **Image:** Read-only blueprint (`pgvector/pgvector:pg16`). 
 - **Container:** Running instance created from an image (`eka_pgvector`). 
@@ -113,6 +138,7 @@ IngestionController
 ## 8. How to Run It
 ### 1. **Start Docker Desktop**
 
+<a id="start-docker-postgres"></a>
 ### 2. **Start Postgres + PGVector** 
    (In the project directory where docker-compose.yaml is located):
    ```bash
@@ -133,7 +159,7 @@ IngestionController
    ![started_spring_boot_monitoring_hikaripool_logs.png](assets/day2/started_spring_boot_monitoring_hikaripool_logs.png)
 
 ## 9. How to Verify It Works (Run All 4 Checks)
-### Check 1 — Seed the 4 sample notes:
+### <span style="color: #0066cc;">Check 1 — Seed the 4 sample notes:
 ```bash
 curl -X POST http://localhost:8080/api/v1/ingest/sample
 ```
@@ -141,14 +167,14 @@ curl -X POST http://localhost:8080/api/v1/ingest/sample
 *(Run this once—calling it twice inserts duplicate rows, which is a great hint for why Day 3/idempotency matters.)*
 ![day_2_ingest_sample_notes.png](assets/day2/day_2_ingest_sample_notes.png)
 
-### Check 2 — Inspect the actual vector rows inside Docker Postgres:
+### <span style="color: #0066cc;">Check 2 — Inspect the actual vector rows inside Docker Postgres:
 ```bash
 docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "SELECT id, left(content, 55) AS preview, metadata, vector_dims(embedding) AS dims FROM vector_store;"
 ```
 You should see 4 rows, your JSON metadata, and dims = 768. You just traced text all the way into a 768-float vector stored in PostgreSQL.
 ![day_2_inspecting_actual_vector_rows_inside_docker_postgres.png](assets/day2/day_2_inspecting_actual_vector_rows_inside_docker_postgres.png)
 
-###  Check 3 — Semantic match with ZERO shared keywords:
+###  <span style="color: #0066cc;">Check 3 — Semantic match with ZERO shared keywords:
 ```bash
 curl -G --data-urlencode "query=app is running out of database connections" "http://localhost:8080/api/v1/ingest/search?topK=2"
 ```
@@ -156,7 +182,7 @@ curl -G --data-urlencode "query=app is running out of database connections" "htt
 The db-runbook.md (HikariCP) note ranks #1 with the highest score, even though "HikariCP" and "exhaustion" are not in your query.
 ![day_2_semantic_match_with_zero_shared_keywords.png](assets/day2/day_2_semantic_match_with_zero_shared_keywords.png)
 
-### Check 4 — Deliberate failure test (observe similarity search's limitation):
+### <span style="color: #0066cc;">Check 4 — Deliberate failure test (observe similarity search's limitation):
 ```bash
 curl -G --data-urlencode "query=how to bake sourdough bread" "http://localhost:8080/api/v1/ingest/search?topK=2"
 ```
@@ -179,3 +205,213 @@ Notice the simple math Postgres just did: `score = 1 - distance` (`1 - 0.29 = 0.
 ```bash
 docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "TRUNCATE TABLE vector_store;"
 ```
+
+---
+
+# Day 3: Document Ingestion, Text Extraction & Chunking
+
+## 1. Objective
+Replace Day 2's hardcoded `/sample` notes with a real file ingestion pipeline (`POST /api/v1/ingest/upload`) that accepts `.txt`, `.md`, or `.pdf` technical guides, **extracts** text with Apache Tika, **chunks** it with `TokenTextSplitter`, stamps rich source metadata onto every chunk, and **stores** the resulting 768-dimensional vectors in PGVector.
+
+## 2. Why This Feature Exists
+An Engineering Knowledge Assistant is useless if developers have to edit Java code to add documentation. Separating ingestion into three clean classes (`IngestionController` → `DocumentReaderService` → `IngestionPipeline`) gives you a testable, reusable ETL workflow—and lays the exact foundation needed later for Day 6 unit tests and optional async RabbitMQ ingestion.
+
+## 3. Essential Concepts (Depth Classification)
+- **ETL Pipeline** (`DocumentReader` → `DocumentTransformer` → `DocumentWriter`) — Spring AI's clean separation of extracting text, transforming/splitting it, and writing to a vector store.
+- Apache Tika (`TikaDocumentReader`): Universal document parser that extracts plain text from PDF, DOCX, Markdown, HTML, and TXT using one Java class.
+- `TokenTextSplitter`:
+  - `TokenTextSplitter` is a **DocumentTransformer** class in **Spring AI** (`org.springframework.ai.transformer.splitter.TokenTextSplitter`) used to split large documents into smaller text chunks based on **token count** rather than character count.
+  - It is primarily used in Retrieval-Augmented Generation (RAG) ETL pipelines to ensure text chunks fit within an embedding model's or LLM's strict token limits before generating vector embeddings.
+  - Key Config Params:<small>
+    - `chunkSize` *(Default: 800)*. The target maximum number of tokens per chunk.
+    - `minChunkSizeChars` *(Default: 350)*. The minimum character length required before looking for a punctuation split point.
+    - `minChunkLengthToEmbed` *(Default: 5)*. Discards leftover trailing chunks shorter than this character length.
+    - `chunkOverlap` **(Spring AI 2.1+)**. Defines how many tokens overlap between consecutive chunks to preserve context across boundaries.</small>
+  > [!IMPORTANT]
+  > Built-in `.withChunkOverlap(...)` was added in **Spring AI 2.1.0**. In **Spring AI 2.0.x (2.0.0–2.0.3)**, `TokenTextSplitter` splits cleanly at token limits and sentence punctuation marks (`.`, `?`, `!`, `\n`) without native token overlap.
+- **Chunk Metadata Enrichment**:
+  Tagging every chunk with `documentId`, `source` (filename), `chunkIndex`, and `totalChunks` so Day 4 can cite exact sources and later support deleting/re-uploading a specific file.
+- **Ingestion Failure Modes**:
+  - **Scanned PDFs:** <small>A PDF made of scanned images has no selectable text; Tika returns an empty string (needs OCR—out of scope for MVP). </small> 
+  - **Duplicate uploads:** <small>Uploading the same file twice inserts duplicate chunks into `vector_store`, skewing `topK` results so all top 3 results might be copies of the exact same paragraph! (In production, we solve this via SHA-256 content hashing or deleting prior chunks by `source`/`documentId` before re-inserting.)   </small>
+  -  <a id="tika-security-fix"></a>**Memory exhaustion on untrusted uploads:** 
+  <small> `TikaDocumentReader` parses files in memory (Spring AI 2.0.3 / 2.1.0 patched `CVE-2026-59338` regarding unbounded Tika write limits). Always cap upload sizes at the HTTP layer (`spring.servlet.multipart.max-file-size`) and allowlist extensions.</small>
+    - ***To Explain above:***
+        >
+        >**1. "Memory exhaustion on untrusted uploads"**
+        >
+        >**What it means:** If you allow random users ("untrusted uploads") to upload files, a malicious or careless user could upload a massive file — or a tiny compressed file (like a "zip bomb" or deeply nested PDF) that expands into gigabytes of text when opened.
+        > 
+        >• **The result:** Your server tries to load all that text into its RAM at once, runs out of memory, and crashes (`OutOfMemoryError`).
+        > 
+        > ---
+        >**2. "`TikaDocumentReader` parses files in memory..."**
+        >
+        >**What it means:** `TikaDocumentReader` (the Spring AI tool that reads text out of PDFs, Word docs, etc.) loads the extracted text directly into your server's RAM.
+        > 
+        >**The bug (CVE-2026-59338):** Older versions of Spring AI did not put a safety cap on how much text Apache Tika was allowed to extract into memory at once. Updating to Spring AI 2.0.3 or 2.1.0 adds a built-in safety limit to stop Tika before it eats all your RAM.
+        >
+        > ---
+        >**3. "Always cap upload sizes at the HTTP layer..."**
+        >
+        >**What it means:** Don't wait until `TikaDocumentReader` opens the file to realize it's too big. Reject oversized files at the front door (when the HTTP request first arrives).
+        >
+        >**How to do it:** Add this to your `application.yml` (or `application.properties`) so Spring Boot blocks anything larger than, say, 10MB before your code even touches it:
+        > ```YML
+        > spring:
+        >   servlet:
+        >       multipart:
+        >           max-file-size: 10MB
+        >           Max-request-size: 10MB
+        > ```
+        >         
+        > ---
+        > **4. "...and allowlist extensions"**
+        > 
+        >**What it means:** Only accept the exact file types your app actually expects (like `.pdf`, `.txt`, `.docx`) and block everything else. Tika supports hundreds of obscure formats, some of which are much easier to exploit than plain text or standard PDFs.
+        > 
+        > 
+
+## 4. Architecture & Data Flow
+```
+POST /api/v1/ingest/upload (multipart/form-data: file=runbook.md)
+  │
+  ▼
+IngestionController
+  │  (HTTP boundary: receives MultipartFile, returns IngestResponse JSON)
+  ▼
+DocumentReaderService
+  │  (1. Validates non-empty file & allowed extension: .txt, .md, .pdf)
+  │  (2. TikaDocumentReader extracts raw text -> List<Document>)
+  │  (3. Rejects blank text, e.g., scanned image-only PDFs)
+  ▼
+IngestionPipeline
+  │  (1. TokenTextSplitter splits raw Document(s) into ~300-token chunks)
+  │  (2. Stamps metadata: documentId, source, chunkIndex, totalChunks)
+  │  (3. Calls VectorStore.add(chunks) -> Gemini Embedding API -> PGVector INSERT)
+  ▼
+HTTP 200 JSON: { documentId, filename, chunksStored }
+```
+![architecture & data flow of RAG.jpg](assets/day3/architecture%20%26%20data%20flow%20of%20RAG.jpg)
+
+![RAG architecture & data flow in Spring AI.jpg](assets/day3/RAG%20architecture%20%26%20data%20flow%20in%20Spring%20AI.jpg)
+*RAG architecture and data flow in Spring AI (Source: [Spring AI Reference: Retrieval Augmented](https://docs.spring.io/spring-ai/reference/concepts.html#concept-rag))*
+
+## 5. Prerequisites
+- Day 2 committed and working (`docker compose up -d` running `eka_pgvector`, `vector_store` table verified). 
+- `GenAiConfig.java` is in `com.nitish.eka.config`. 
+- Check what version of Spring AI your `pom.xml` uses (in `<spring-ai.version>`). If it is `2.0.0`–`2.0.2`, consider bumping to `2.0.3` (or `2.1.0`) when convenient for the [Tika security fix](#tika-security-fix)
+
+## 6. How to Run it
+1. Make sure [Docker Postgres is running](#start-docker-postgres) (`docker compose up -d`).
+2. Clear Day 2's dummy rows *(if they exist)* so your database only holds clean Day 3 chunks:
+   ```bash
+   docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "TRUNCATE TABLE vector_store;"
+   ```
+    - In below screenshot, viewing the sample records (that we added on Day 2) using Dbeaver:
+   ![DBeaver viewing Sample data from PostGres.png](assets/day3/DBeaver%20viewing%20Sample%20data%20from%20PostGres.png)
+    - ![PostGres Sample Ingestion records deleted using docker postgres truncate command.png](assets/day3/PostGres%20Sample%20Ingestion%20records%20deleted%20using%20docker%20postgres%20truncate%20command.png)
+3. Start Spring Boot (`./mvnw spring-boot:run` or run from IntelliJ).
+
+## How to Verify It Works (Run all 4 checks)
+
+### <span style="color: #0066cc;">Check 1 – Upload the real runbook file:</span>
+```bash
+curl -X POST http://localhost:8080/api/v1/ingest/upload -F "file=@docs/samples/payment-service-runbook.md"
+```
+Expected JSON (exact `chunksStored` will be around 3–5 depending on token boundaries):
+```json
+{
+  "documentId": "a1b2c3d4-...",
+  "filename": "payment-service-runbook.md",
+  "chunksStored": 4
+}
+```
+Executed cURL from postman:
+![day-3-upload-real-runbook-file-verified-via-postman.png](assets/day3/day-3-upload-real-runbook-file-verified-via-postman.png)
+Notice that response says **4 chunks created**. So we should see 4 corresponding records in PostGres.
+
+*Verified above on DBeaver:*
+![day3-ingested-real-runbook-in-postgres-and-verified-records-chunks-on-dbeaver.png](assets/day3/day3-ingested-real-runbook-in-postgres-and-verified-records-chunks-on-dbeaver.png)
+
+### <span style="color: #0066cc;">Check 2 – Inspect the chunked rows & metadata in Postgres:</span>
+```bash
+docker exec -it eka_pgvector psql -U eka_user -d eka_db -c "SELECT metadata->>'source' AS src, metadata->>'chunkIndex' AS idx, metadata->>'totalChunks' AS total, length(content) AS chars, left(content, 60) AS preview FROM vector_store ORDER BY (metadata->>'chunkIndex')::int;"
+```
+
+OR
+
+postgres query:
+```sql
+SELECT 
+    metadata->>'source' AS src, 
+    (metadata->>'chunkIndex')::int AS idx, 
+    (metadata->>'totalChunks')::int AS total, 
+    length(content) AS chars, 
+    left(content, 60) AS preview 
+FROM vector_store 
+ORDER BY src, idx;
+```
+Look at `idx`, `total`, `chars`, and `preview`. You should see your single Markdown file cleanly split into numbered chunks with `chunkIndex 0, 1, 2, ...` and full traceability metadata!
+![day3-check2-inspecting-chunked-rows-and-metadata-in-postgres.png](assets/day3/day3-check2-inspecting-chunked-rows-and-metadata-in-postgres.png)
+
+### <span style="color: #0066cc;">Check 3 – Search for a specific incident (verify the exact right chunk ranks #1):</span>
+```bash
+curl -G --data-urlencode "query=Why are checkout threads timing out waiting for JDBC connections during evening UPI traffic?" "http://localhost:8080/api/v1/ingest/search?topK=2"
+```
+**Expected:** <br>The `PAY-504` / `@Transactional` + HikariCP chunk ranks #1 with a strong score, while the Redis/JWT/RabbitMQ chunks rank lower.
+![day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png](assets/day3/day3-check3-ingestion-search-api-searching-for-specific-incident-and-verifying-score.png)
+
+### <span style="color: #0077cc;">Check 1, 2 & 3 i.e. Ingesting & Inspecting <span style="background-color:#e9ff32;">With Chunk Overlapping:</span></span>
+![day3-check1-check2-check3-ingesting-runbook-with-CHUNK_OVERLAPPING.png](assets/day3/day3-check1-check2-check3-ingesting-runbook-with-CHUNK_OVERLAPPING.png)
+
+### <span style="color: #0066cc;">Check 4 – Negative validation test (test your guardrails):</span>
+#### <span style="background-color: #FFF5D9">A. Try uploading an unsupported file (e.g., `pom.xml`):
+```bash
+curl -i -X POST http://localhost:8080/api/v1/ingest/upload -F "file=@pom.xml"
+```
+**Expected:** <br>Request is rejected with `Unsupported file type. Allowed formats: [.txt, .md, .pdf]` (returns HTTP 500 for now; on Day 7 we will map `IllegalArgumentException` to a clean HTTP `400 Bad Request via GlobalExceptionHandler`).
+![day3-check4-trying-to-ingest-unsupported-file.png](assets/day3/day3-check4-trying-to-ingest-unsupported-file.png)
+
+#### <span style="background-color: #FFF5D9">B. Trying to Injest (a) File exceeding allowed size limit & (b) Scanned PDF:</span>
+![day3-check4-trying-to-ingest-file-exceeding-allowed-limit-andscanned-pdf.png](assets/day3/day3-check4-trying-to-ingest-file-exceeding-allowed-limit-andscanned-pdf.png)
+
+## Troubleshooting & Common Issues
+
+- **Compile error on `TokenTextSplitter.builder()` or `withChunkOverlap`**
+  Make sure `.withChunkOverlap(50)` is not uncommented if `pom.xml` targets Spring AI `2.0.x`. Chunk overlap support was introduced in Spring AI `2.1.0+`.
+- **`MaxUploadSizeExceededException`**
+  The uploaded file exceeds the `5MB` multipart limit configured in `application.yml`.
+- **Scanned PDF returns `"No extractable text found"`**
+  Expected behavior. Apache Tika extracts embedded text streams, not pixels from scanned images. Scanned PDFs require an OCR step prior to ingestion.
+- **Gemini `429` rate limit during `vectorStore.add(chunks)`**
+  Free-tier embedding APIs enforce per-minute request and token limits. Keep local test files small (1–10 pages). In production, large documents should be processed in batches using an async worker (e.g., RabbitMQ).
+- **Duplicate rows when uploading the same file twice**
+  *Known MVP limitation:* Re-uploading the same file currently appends duplicate chunks to `vector_store`. Future work will add idempotency via SHA-256 content hashing or delete-by-source before re-ingesting.
+
+
+
+## Architecture & Design Notes
+
+### Why chunk documents instead of embedding the whole file?
+Embedding a long, multi-topic document averages unrelated concepts into a single diluted vector, which hurts retrieval accuracy and wastes LLM context window tokens.
+
+### Chunk size & overlap tradeoffs
+- **Too small:** Breaks surrounding context (e.g., separating an error code from its resolution).
+- **Too large:** Dilutes vector focus and reduces search precision.
+- **Overlap:** Repeats boundary tokens so sentences aren't cut in half, at the cost of slightly higher storage usage and extra embedding API calls.
+
+### Why attach metadata (`documentId`, `source`, `chunkIndex`)?
+- **Citations:** Lets RAG responses reference the exact source file and chunk position.<br>
+  <span style="color: grey; background-color:#FFF5D9;">Because each chunk has `source` (the filename) and `chunkIndex` (its position), the AI can tell the user, *"I got this answer from runbook.md, section 2."* This builds trust and lets people check the original file.</span>
+- **Lifecycle management:** Makes it possible to delete or update specific chunks when a document is re-uploaded.<br>
+  <span style="color: grey; background-color:#FFF5D9;">If you edit a file and upload it again, you need to remove the old version. Without `documentId` or `source` attached, you wouldn't know which chunks belong to that file – you'd be stuck with outdated or duplicate text in your database.</span>
+- **Access control & filtering:** Supports metadata-based filtering (e.g., per-tenant or per-department security).<br>
+  <span style="color: grey; background-color:#FFF5D9;">If different teams or customers share the same database, you can tag chunks with labels like department: HR or tenantId: CompanyA. When someone searches, you filter by those tags so the AI only pulls chunks that person is allowed to see.</span>
+
+### Common ingestion pipeline failure modes
+- **Scanned PDFs:** Yield empty text without an OCR pre-processing step.
+- **Complex formatting:** Tables and code blocks can lose structure during raw text extraction.
+- **Duplicate uploads:** Pollute `topK` similarity search results if idempotency isn't enforced.
+- **Memory exhaustion:** Synchronous in-memory parsing of very large files can trigger `OutOfMemoryError`.
+- **API throttling:** Bursting large chunk batches can hit embedding provider rate limits (`429`).

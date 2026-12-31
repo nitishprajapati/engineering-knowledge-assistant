@@ -33,6 +33,21 @@ spring:
         index-type: HNSW
         distance-type: COSINE_DISTANCE
         dimensions: 768
+
+  # set file-upload size limits—capping each uploaded file at 5MB and the entire multipart request at 5MB.
+  servlet:
+    multipart:
+      # Maximum size allowed for a single uploaded file (default in Spring Boot is 1MB).
+      max-file-size: 5MB
+      # Maximum total size allowed for the entire multipart request, including all files and form fields (default is 10MB).
+      max-request-size: 5MB
+
+# Custom application settings for EKA (Engineering Knowledge Assistant)
+eka:
+  ingestion:
+    chunk-size: 300            # Target tokens per chunk (~220-250 words)
+    min-chunk-size-chars: 100  # Avoid tiny fragments when breaking on punctuation
+
 logging:
   level:
     org.springframework.ai: DEBUG
