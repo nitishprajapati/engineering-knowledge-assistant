@@ -222,13 +222,15 @@ An Engineering Knowledge Assistant is useless if developers have to edit Java co
 - `TokenTextSplitter`:
   - `TokenTextSplitter` is a **DocumentTransformer** class in **Spring AI** (`org.springframework.ai.transformer.splitter.TokenTextSplitter`) used to split large documents into smaller text chunks based on **token count** rather than character count.
   - It is primarily used in Retrieval-Augmented Generation (RAG) ETL pipelines to ensure text chunks fit within an embedding model's or LLM's strict token limits before generating vector embeddings.
-  - Key Config Params:<small>
-    - `chunkSize` *(Default: 800)*. The target maximum number of tokens per chunk.
-    - `minChunkSizeChars` *(Default: 350)*. The minimum character length required before looking for a punctuation split point.
-    - `minChunkLengthToEmbed` *(Default: 5)*. Discards leftover trailing chunks shorter than this character length.
-    - `chunkOverlap` **(Spring AI 2.1+)**. Defines how many tokens overlap between consecutive chunks to preserve context across boundaries.</small>
-  > [!IMPORTANT]
-  > Built-in `.withChunkOverlap(...)` was added in **Spring AI 2.1.0**. In **Spring AI 2.0.x (2.0.0–2.0.3)**, `TokenTextSplitter` splits cleanly at token limits and sentence punctuation marks (`.`, `?`, `!`, `\n`) without native token overlap.
+  - Key Config Params:
+    - <small>`chunkSize` *(Default: 800)*. The target maximum number of tokens per chunk.</small>
+    - <small>`minChunkSizeChars` *(Default: 350)*. The minimum character length required before looking for a punctuation split point.</small>
+    - <small>`minChunkLengthToEmbed` *(Default: 5)*. Discards leftover trailing chunks shorter than this character length.</small>
+    - <small>`chunkOverlap` **(Spring AI 2.1+)**. Defines how many tokens overlap between consecutive chunks to preserve context across boundaries.</small>
+
+    > [!IMPORTANT]
+    > Built-in `.withChunkOverlap(...)` was added in **Spring AI 2.1.0**. In **Spring AI 2.0.x (2.0.0–2.0.3)**, `TokenTextSplitter` splits cleanly at token limits and sentence punctuation marks (`.`, `?`, `!`, `\n`) without native token overlap.
+
 - **Chunk Metadata Enrichment**:
   Tagging every chunk with `documentId`, `source` (filename), `chunkIndex`, and `totalChunks` so Day 4 can cite exact sources and later support deleting/re-uploading a specific file.
 - **Ingestion Failure Modes**:
